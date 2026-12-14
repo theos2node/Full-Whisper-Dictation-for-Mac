@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from .persistence import load_history, load_settings
+from .transcription import Result, Transcriptions
 
 import numpy as np
 import pyperclip
@@ -860,7 +861,7 @@ class OnboardingDialog(QDialog):
 
 
 class SignalHandler(QObject):
-    transcription_complete = pyqtSignal(str)
+    transcription_complete = pyqtSignal(object)
     status_update = pyqtSignal(str)
     start_recording_requested = pyqtSignal()
     stop_recording_requested = pyqtSignal()
@@ -887,6 +888,7 @@ class WhisperDictationApp(QMainWindow):
         self.logger = self._setup_logger()
 
         self.signal_handler = SignalHandler()
+        self.transcriptions = Transcriptions(self.signal_handler.transcription_complete.emit)
         self.recording = False
         self.audio_data: list[np.ndarray] = []
         self.cancel_requested = False
@@ -1517,6 +1519,7 @@ class WhisperDictationApp(QMainWindow):
         if self.backend is None or not self.backend_ready:
             self._set_status("Model still preparing... please wait.")
             return
+        self.transcriptions.begin()
         self.recording = True
         with self.audio_lock:
             self.audio_data = []
@@ -1575,13 +1578,12 @@ class WhisperDictationApp(QMainWindow):
         self.overlay.show_state("Transcribing...")
         self._set_status("Transcribing...")
         self.logger.info("Recording stopped, starting transcription")
-        threading.Thread(target=self._process_audio, args=(chunks,), daemon=True).start()
+        self.transcriptions.submit(lambda: self._process_audio(chunks))
 
-    def _process_audio(self, chunks: list[np.ndarray]):
+    def _process_audio(self, chunks: list[np.ndarray]) -> str:
         if not chunks:
             self.logger.info("No audio captured; skipping transcription")
-            self.signal_handler.transcription_complete.emit("")
-            return
+            return ""
         audio = np.concatenate(chunks, axis=0).flatten().astype(np.float32)
         duration_s = len(audio) / float(self.sample_rate)
         peak = float(np.max(np.abs(audio))) if audio.size else 0.0
@@ -1595,17 +1597,14 @@ class WhisperDictationApp(QMainWindow):
         )
         if duration_s < self.min_audio_seconds:
             self.logger.info("Audio too short; skipping transcription")
-            self.signal_handler.transcription_complete.emit("")
-            return
+            return ""
         if peak > 0.0:
             gain = min(20.0, 0.92 / peak)
             if gain > 1.0:
                 audio = np.clip(audio * gain, -1.0, 1.0)
                 self.logger.info("Applied automatic input gain: %.2fx", gain)
         if self.backend is None:
-            self.signal_handler.status_update.emit("Backend unavailable.")
-            self.logger.error("Backend unavailable during transcription")
-            return
+            raise RuntimeError("Backend unavailable.")
 
         temp_path = ""
         try:
@@ -1615,12 +1614,7 @@ class WhisperDictationApp(QMainWindow):
             wavfile.write(temp_path, self.sample_rate, (pcm16 * 32767.0).astype(np.int16))
             text = self.backend.transcribe(temp_path, self.language)
             self.logger.info("Transcription produced %d chars", len(text))
-            self.signal_handler.transcription_complete.emit(text)
-        except Exception as exc:
-            print(f"Transcription failed: {exc}")
-            self.signal_handler.status_update.emit(f"Transcription failed: {exc}")
-            self.logger.exception("Transcription failed: %s", exc)
-            self.signal_handler.transcription_complete.emit("")
+            return text
         finally:
             if temp_path and os.path.exists(temp_path):
                 os.unlink(temp_path)
@@ -1630,9 +1624,19 @@ class WhisperDictationApp(QMainWindow):
             return
         pyperclip.copy(text)
 
-    def handle_transcription(self, text):
+    def handle_transcription(self, result: Result):
+        if self.is_quitting:
+            return
+        text = result.text
         if text:
             self._append_history(text)
+        if not self.transcriptions.is_current(result):
+            return
+        if result.error:
+            self._set_status(result.error)
+            self.overlay.hide()
+            return
+        if text:
             try:
                 self._copy_to_clipboard(text)
                 self.logger.info("Copied transcript to clipboard")
@@ -1807,6 +1811,7 @@ class WhisperDictationApp(QMainWindow):
 
     def quit_app(self):
         self.is_quitting = True
+        self.transcriptions.close()
         app = QApplication.instance()
         if self.hotkey_scope == "local" and app is not None:
             try:
