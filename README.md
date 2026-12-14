@@ -34,6 +34,18 @@ Optional `global` mode is available:
 - Captures hold-to-talk outside the app window.
 - Requires Accessibility + Input Monitoring permissions.
 
+### Can I use this instead of Mac Dictation?
+
+Choose global mode to dictate while another app is active. Hold your configured
+hotkey, release it, then paste with Command-V. Whisper Dictation leaves the
+macOS Dictation shortcut and system files alone. It does not type into the
+focused app automatically.
+
+You can start another take while the previous one transcribes. Takes are
+processed in order and successful transcripts stay in history. Only the
+latest take controls the clipboard and listening overlay. A failed take
+shows its error and leaves the clipboard unchanged.
+
 ## Technical stack
 
 - UI/runtime: `PyQt6`
