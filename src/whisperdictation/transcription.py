@@ -1,7 +1,8 @@
 """Keep transcription work ordered and UI updates scoped to the latest take."""
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from queue import SimpleQueue
+from threading import Event, Thread
 from dataclasses import dataclass
 from typing import Callable
 
@@ -16,15 +17,28 @@ class Result:
 class Transcriptions:
     def __init__(self, emit: Callable[[Result], None]):
         self._emit = emit
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dictation")
         self._take = 0
+        self._closed = Event()
+        self._queue: SimpleQueue[tuple[int, Callable[[], str]] | None] = SimpleQueue()
+        # A stalled native inference call must not keep the app alive on quit.
+        self._worker = Thread(target=self._consume, name="dictation", daemon=True)
+        self._worker.start()
 
     def begin(self) -> None:
         # Invalidate old UI updates immediately, even before the new take ends.
         self._take += 1
 
     def submit(self, transcribe: Callable[[], str]) -> None:
-        self._executor.submit(self._run, self._take, transcribe)
+        if not self._closed.is_set():
+            self._queue.put((self._take, transcribe))
+
+    def _consume(self) -> None:
+        while True:
+            work = self._queue.get()
+            if work is None or self._closed.is_set():
+                return
+            self._run(*work)
+            del work
 
     def _run(self, take: int, transcribe: Callable[[], str]) -> None:
         try:
@@ -32,10 +46,12 @@ class Transcriptions:
         except Exception as exc:
             logging.getLogger("whisperdictation").exception("Transcription failed")
             result = Result(take, error=f"Transcription failed: {exc}")
-        self._emit(result)
+        if not self._closed.is_set():
+            self._emit(result)
 
     def is_current(self, result: Result) -> bool:
         return result.take == self._take
 
     def close(self) -> None:
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        self._closed.set()
+        self._queue.put(None)

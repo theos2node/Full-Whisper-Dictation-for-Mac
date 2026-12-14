@@ -52,3 +52,25 @@ class TranscriptionTests(unittest.TestCase):
         result = self.results.get(timeout=3)
         self.takes.begin()
         self.assertFalse(self.takes.is_current(result))
+
+    def test_quit_during_inference_skips_pending_work_and_late_callbacks(self):
+        started = Event()
+        release = Event()
+        queued = Event()
+        self.addCleanup(release.set)
+
+        def blocked():
+            started.set()
+            release.wait(3)
+            return "too late"
+
+        self.takes.submit(blocked)
+        self.assertTrue(started.wait(3))
+        self.takes.submit(lambda: queued.set() or "queued")
+        self.assertTrue(self.takes._worker.daemon)
+        self.takes.close()
+        release.set()
+        self.takes._worker.join(timeout=3)
+        self.assertFalse(self.takes._worker.is_alive())
+        self.assertFalse(queued.is_set())
+        self.assertTrue(self.results.empty())
